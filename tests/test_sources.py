@@ -54,6 +54,14 @@ class Sources(unittest.TestCase):
         self.assertEqual(sorted(state), ["wlogout"])
         self.tool("apply"); self.assertEqual(self.read(f"{self.root}/etc/pacman.conf").count("IgnorePkg"), 1)   # repeated: one block
 
+    def test_kept_packages_are_installed_and_leftovers_stay_listed(self):
+        os.makedirs(f"{self.root}/var/lib/sunshine")
+        self.write(f"{self.root}/var/lib/sunshine/wanted-packages", "wlogout\nnowhere\n--evil\n")
+        os.remove(f"{self.w}/v-wlogout")
+        self.tool("apply")
+        self.assertEqual(self.read(f"{self.w}/v-wlogout").strip(), "1.3-1")
+        self.assertEqual(self.read(f"{self.root}/var/lib/sunshine/wanted-packages"), "nowhere\n")
+
     def test_missing_packages_are_ignored(self):
         self.assertNotIn("gone", self.tool("status").stdout)
 

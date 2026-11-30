@@ -14,6 +14,7 @@ sunshine-sources update [--user NAME] bring handed-over packages up to date from
 import json
 import os
 import pwd
+import re
 import shutil
 import subprocess
 import sys
@@ -210,7 +211,44 @@ def online():
     return run(["curl", "-fsS", "--max-time", "12", "-o", "/dev/null", "-I", "https://archlinux.org/"], timeout=20).returncode == 0
 
 
+WANTED = ROOT + "/var/lib/sunshine/wanted-packages"
+
+
+def install_wanted(user):
+    """Packages the user chose to keep during an upgrade that could not be installed then (AUR, or no network)."""
+    try:
+        with open(WANTED) as f:
+            names = [n for n in f.read().split() if re.fullmatch(r"[a-z0-9][a-z0-9@._+-]{0,127}", n)]
+    except OSError:
+        return
+    if not names or not online():
+        return
+    run(["pacman", "-Sy", "--noconfirm"], timeout=600)
+    left = []
+    for name in names:
+        if installed_version(name):
+            continue
+        found = resolve({"name": name})
+        if not found:
+            log(f"  {name}: not found in the repositories or the AUR"); left.append(name)
+            continue
+        ok, detail = take_from({"name": name}, found[0], found[1], user, None)
+        if ok and found[0] == "aur":
+            state = load_state()
+            state[name] = {"source": "aur", "version": installed_version(name)}      # no pacman repository updates it: we do
+            save_state(state)
+        log(f"  {name}: installed from {found[0]}" if ok else f"  {name}: {detail}")
+        if not ok:
+            left.append(name)
+    if left:
+        with open(WANTED, "w") as f:
+            f.write("\n".join(left) + "\n")
+    else:
+        os.remove(WANTED)
+
+
 def apply(user):
+    install_wanted(user)
     entries, state = load_list(), load_state()
     todo = [e for e in entries if e["name"] not in state and installed_version(e["name"])]
     if not todo:
