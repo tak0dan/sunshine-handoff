@@ -1,0 +1,11 @@
+[Trigger]
+Operation = Install
+Operation = Remove
+Operation = Upgrade
+Type = Package
+Target = *
+
+[Action]
+Description = Handing components to their mainstream packages...
+When = PostTransaction
+Exec = /usr/bin/sunshine-handoff apply

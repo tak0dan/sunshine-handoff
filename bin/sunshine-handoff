@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Hands components over to their mainstream packages, and back again.
+
+sunshine-handoff status [--json]     which components have a mainstream package installed, and what Sunshine has set aside
+sunshine-handoff apply [--quiet]     make reality match: set aside Sunshine's own copies where a mainstream package owns them,
+                                     put them back where that package was removed. Safe to run any number of times.
+sunshine-handoff skip-paths          the paths no Sunshine tool may write (for toolsync and updaters), one per line
+"""
+import fnmatch
+import glob
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import tomllib
+
+ROOT = os.environ.get("SUNSHINE_ROOT", "")
+MAP = os.environ.get("SUNSHINE_PACKAGE_MAP", ROOT + "/usr/share/sunshine/package-map.toml")
+STATE = ROOT + "/var/lib/sunshine/handoff.json"
+BACKUP = ROOT + "/var/lib/sunshine/handoff-backup"
+SAFE_PREFIXES = ("/usr/local/",)   # only unpackaged Sunshine copies are ever moved; pacman-owned files are pacman's business
+
+
+def load_map():
+    with open(MAP, "rb") as f:
+        comps = tomllib.load(f).get("component", [])
+    for c in comps:
+        for pattern in c.get("bundled", []):
+            if not pattern.startswith(SAFE_PREFIXES) or ".." in pattern:
+                raise SystemExit(f"package map: refusing bundled path outside /usr/local: {pattern}")
+    return comps
+
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {"handed_off": {}}
+
+
+def save_state(state):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f, indent=2, sort_keys=True)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, STATE)
+
+
+def installed():
+    r = subprocess.run(["pacman", "-Qq"], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise SystemExit("the package database cannot be read: nothing changed")
+    return set(r.stdout.split())
+
+
+def owned(path):
+    return subprocess.run(["pacman", "-Qoq", path], capture_output=True).returncode == 0
+
+
+def matches(pattern):
+    return sorted(glob.glob(ROOT + pattern))
+
+
+def set_aside(comp, entry, log):
+    for pattern in comp.get("bundled", []):
+        for full in matches(pattern):
+            path = full[len(ROOT):]
+            if os.path.isdir(full) and not os.path.islink(full):
+                continue
+            if owned(path):
+                continue
+            dest = f"{BACKUP}/{comp['id']}{path}"
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            shutil.move(full, dest)
+            if path not in entry["set_aside"]:
+                entry["set_aside"].append(path)
+            log(f"{comp['id']}: {path} set aside (the mainstream package owns this now)")
+
+
+def put_back(comp_id, entry, log):
+    for path in entry.get("set_aside", []):
+        src = f"{BACKUP}/{comp_id}{path}"
+        if os.path.exists(src) and not os.path.exists(ROOT + path):
+            os.makedirs(os.path.dirname(ROOT + path), exist_ok=True)
+            shutil.move(src, ROOT + path)
+            log(f"{comp_id}: {path} restored")
+
+
+def apply(quiet=False):
+    log = (lambda m: None) if quiet else print
+    comps, have, state = load_map(), installed(), load_state()
+    handed = state["handed_off"]
+    for comp in comps:
+        owners = [p for p in comp["mainstream"] if p in have]
+        cid = comp["id"]
+        if owners:
+            entry = handed.get(cid) or {"owners": [], "since": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "set_aside": []}
+            if entry["owners"] != owners:
+                log(f"{cid}: owned by {', '.join(owners)} (pacman/AUR)")
+            entry["owners"] = owners
+            handed[cid] = entry
+            set_aside(comp, entry, log)
+        elif cid in handed:
+            put_back(cid, handed.pop(cid), log)
+            log(f"{cid}: the mainstream package was removed; Sunshine provides it again")
+    save_state(state)
+    return 0
+
+
+def skip_paths():
+    comps = {c["id"]: c for c in load_map()}
+    out = []
+    for cid in load_state()["handed_off"]:
+        out += comps.get(cid, {}).get("bundled", [])
+    return sorted(set(out))
+
+
+def blocked(path):
+    """True when no Sunshine tool may write `path` (used by sunshine-toolsync)."""
+    return any(fnmatch.fnmatch(path, pat) for pat in skip_paths())
+
+
+def main(argv):
+    cmd = argv[0] if argv else "status"
+    if cmd == "apply":
+        if os.geteuid() != 0 and not ROOT:
+            print("run with sudo", file=sys.stderr); return 1
+        return apply("--quiet" in argv)
+    if cmd == "skip-paths":
+        print("\n".join(skip_paths())); return 0
+    if cmd == "blocked" and len(argv) == 2:
+        return 0 if blocked(argv[1]) else 1
+    if cmd == "status":
+        comps, have, state = load_map(), installed(), load_state()
+        rows = [{"component": c["id"], "mainstream_installed": [p for p in c["mainstream"] if p in have],
+                 "handed_off": c["id"] in state["handed_off"], "set_aside": state["handed_off"].get(c["id"], {}).get("set_aside", [])} for c in comps]
+        if "--json" in argv:
+            print(json.dumps(rows, indent=2))
+        else:
+            for r in rows:
+                who = ", ".join(r["mainstream_installed"]) or "Sunshine"
+                pend = "" if bool(r["mainstream_installed"]) == r["handed_off"] else "   (run: sudo sunshine-handoff apply)"
+                print(f"  {r['component']:<16} provided by: {who}{pend}")
+        return 0
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

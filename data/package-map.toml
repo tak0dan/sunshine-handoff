@@ -1,0 +1,28 @@
+# Which Sunshine-supplied components have a mainstream counterpart (pacman repository or AUR). One list for every tool.
+# When one of `mainstream` is installed, that package owns the component: Sunshine removes its own unpackaged copies (kept as a backup),
+# records the handoff, and nothing of Sunshine (toolsync, updates) writes those paths again until the mainstream package is removed.
+
+[[component]]
+id = "sunshine-store"
+mainstream = ["sunshine-store", "sunshine-store-git"]          # AUR (maintained upstream by tak0dan)
+bundled = ["/usr/local/bin/sunshine-store", "/usr/local/bin/sunshine-store-*", "/usr/local/share/applications/sunshine-store*.desktop"]
+
+[[component]]
+id = "windfall"
+mainstream = ["windfall", "windfall-git"]                      # AUR (tak0dan)
+bundled = ["/usr/local/bin/windfall*"]
+
+[[component]]
+id = "snapshot-tools"
+mainstream = ["timeshift", "snapper", "snap-pac", "btrfs-assistant"]   # Arch extra: never Sunshine-owned
+bundled = []
+
+[[component]]
+id = "librepods"
+mainstream = ["librepods", "librepods-git"]                    # AUR / Chaotic-AUR
+bundled = ["/usr/local/bin/librepods"]
+
+[[component]]
+id = "calamares"
+mainstream = ["calamares", "calamares-git"]                    # AUR. The live ISO carries Sunshine's patched build; installed systems remove it
+bundled = []
