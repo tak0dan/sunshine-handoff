@@ -1,32 +1,109 @@
-import json, os, subprocess, sys, tempfile, unittest
+import json, os, subprocess, sys, tempfile, threading, unittest, urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
 HERE = os.path.dirname(os.path.abspath(__file__)); TOOL = os.path.join(HERE, "..", "bin", "sunshine-sources")
+
+# A fake pacman over db.json: {"repos": {repo: {name: pkg}}, "local": {name: pkg}}; pkg = {version, url, provides, conflicts}
+FAKE_PACMAN = r'''#!/usr/bin/env python3
+import json, os, sys
+W = os.environ["FAKE_W"]; a = sys.argv[1:]; prog = os.path.basename(sys.argv[0])
+db = json.load(open(W + "/db.json"))
+if prog == "pacman-conf":
+    print("\n".join(db["repos"]) if a == ["--repo-list"] else W + "/dbpath/"); sys.exit()
+def show(n, p):
+    j = lambda k: "  ".join(p.get(k, [])) or "None"
+    print(f"Name            : {n}\nVersion         : {p['version']}\nURL             : {p.get('url') or 'None'}\nProvides        : {j('provides')}\nConflicts With  : {j('conflicts')}\n")
+op, args = a[0], [x for x in a[1:] if not x.startswith("--")]
+local = db["local"]
+if op == "-Q":
+    if args[0] not in local: sys.exit(1)
+    print(args[0], local[args[0]]["version"])
+elif op == "-Qi":
+    for n in (args or local):
+        if n not in local: sys.exit(1)
+        show(n, local[n])
+elif op == "-Sl":
+    if args:
+        for n, p in db["repos"][args[0]].items(): print(args[0], n, p["version"])
+elif op == "-Slq": print("\n".join(db["repos"].get("sunshine", {})))
+elif op == "-Si":
+    repo, n = args[0].split("/")
+    if n not in db["repos"].get(repo, {}): sys.exit(1)
+    show(n, db["repos"][repo][n])
+elif op == "-S":
+    open(W + "/log", "a").write(" ".join(a) + "\n")
+    repo, n = args[-1].split("/")
+    new = db["repos"][repo][n]
+    if "--ask=4" in a:
+        for c in new.get("conflicts", []): local.pop(c, None)
+    local[n] = new; json.dump(db, open(W + "/db.json", "w"))
+elif op == "-Qdq": sys.exit(1)
+'''
+
+
+def pkg(version, url="https://github.com/o/p", provides=(), conflicts=()):
+    return {"version": version, "url": url, "provides": list(provides), "conflicts": list(conflicts)}
+
+
+class Aur(BaseHTTPRequestHandler):
+    packages = {}
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        u = urllib.parse.urlsplit(self.path)
+        if "/search/" in u.path:
+            term = u.path.rsplit("/", 1)[1]
+            hits = [p for n, p in self.packages.items() if term in n]
+        else:
+            hits = [self.packages[n] for n in urllib.parse.parse_qs(u.query).get("arg[]", []) if n in self.packages]
+        self.send_response(200); self.end_headers()
+        self.wfile.write(json.dumps({"type": "multiinfo", "results": hits}).encode())
 
 
 class Sources(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Aur)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown(); cls.server.server_close()
+
     def setUp(self):
-        self.w = tempfile.mkdtemp(); self.root = f"{self.w}/r"; self.bin = f"{self.w}/bin"; os.makedirs(self.bin); os.makedirs(f"{self.root}/etc")
+        Aur.packages = {}
+        self.w = tempfile.mkdtemp(); self.root = f"{self.w}/r"; self.bin = f"{self.w}/bin"
+        os.makedirs(self.bin); os.makedirs(f"{self.root}/etc"); os.makedirs(f"{self.w}/dbpath/sync")
         self.write(f"{self.root}/etc/pacman.conf", "[options]\nHoldPkg = pacman\n\n[sunshine]\nServer = x\n\n[extra]\nInclude = y\n")
-        self.write(f"{self.w}/list.toml", '[[package]]\nname = "wlogout"\n[[package]]\nname = "gtkmm"\n[[package]]\nname = "gone"\n')
-        # fake pacman: local versions in files v-NAME; [chaotic-aur] offers wlogout 1.3-1, [extra] offers an OLDER gtkmm; sunshine lists both
-        self.write(f"{self.w}/v-wlogout", "1.2-1"); self.write(f"{self.w}/v-gtkmm", "3.9-2")
-        self.fake("pacman", f'''case "$1" in
-  -Q) [ -f {self.w}/v-$2 ] && echo "$2 $(cat {self.w}/v-$2)";;
-  -Si) case "$2" in chaotic-aur/wlogout) echo "Version         : 1.3-1";; extra/gtkmm) echo "Version         : 3.8-1";; *) exit 1;; esac;;
-  -Slq) printf 'wlogout\\ngtkmm\\n';;
-  -S) shift; for a in "$@"; do case $a in chaotic-aur/wlogout) echo 1.3-1 > {self.w}/v-wlogout; echo "$a" >> {self.w}/log;; sunshine/*) echo BAD >> {self.w}/log;; esac; done;;
-  -Sy) :;; esac''')
-        self.fake("vercmp", 'python3 -c "import sys;a,b=sys.argv[1:];print(-1 if a<b else (0 if a==b else 1))" "$1" "$2"')
-        self.fake("curl", f"[ ! -f {self.w}/offline ]")
+        self.names("wlogout", "gtkmm", "gone")
+        self.db = {"repos": {"core": {"filler": pkg("1-1")}, "extra": {"gtkmm": pkg("3.8-1")},
+                             "chaotic-aur": {"wlogout": pkg("1.3-1")}, "sunshine": {"wlogout": pkg("9-1"), "gtkmm": pkg("9-1")}},
+                   "local": {"wlogout": pkg("1.2-1"), "gtkmm": pkg("3.9-2")}}
+        self.save_db()
+        for repo in self.db["repos"]:
+            self.write(f"{self.w}/dbpath/sync/{repo}.db", "")
+        self.fake("pacman", FAKE_PACMAN); self.fake("pacman-conf", FAKE_PACMAN)
+        self.fake("vercmp", '#!/bin/sh\npython3 -c "import sys;a,b=sys.argv[1:];print(-1 if a<b else (0 if a==b else 1))" "$1" "$2"\n')
+        self.fake("curl", f"#!/bin/sh\n[ ! -f {self.w}/offline ]\n")
+
+    def names(self, *names, extra=""):
+        self.write(f"{self.w}/list.toml", "".join(f'[[package]]\nname = "{n}"\n' for n in names) + extra)
+
+    def save_db(self):
+        self.write(f"{self.w}/db.json", json.dumps(self.db))
 
     def write(self, p, t):
         with open(p, "w") as f:
             f.write(t)
 
     def fake(self, n, body):
-        self.write(f"{self.bin}/{n}", f"#!/bin/sh\n{body}\n"); os.chmod(f"{self.bin}/{n}", 0o755)
+        self.write(f"{self.bin}/{n}", body); os.chmod(f"{self.bin}/{n}", 0o755)
 
     def tool(self, *a):
-        env = dict(os.environ, SUNSHINE_ROOT=self.root, SUNSHINE_PREINSTALLED=f"{self.w}/list.toml", SUNSHINE_AUR_URL="http://127.0.0.1:1", PATH=f"{self.bin}:{os.environ['PATH']}")
+        env = dict(os.environ, SUNSHINE_ROOT=self.root, SUNSHINE_PREINSTALLED=f"{self.w}/list.toml", FAKE_W=self.w,
+                   SUNSHINE_AUR_URL=f"http://127.0.0.1:{self.server.server_port}", PATH=f"{self.bin}:{os.environ['PATH']}")
         return subprocess.run([sys.executable, TOOL, *a], capture_output=True, text=True, env=env, timeout=120)
 
     def read(self, p):
@@ -36,6 +113,19 @@ class Sources(unittest.TestCase):
         except OSError:
             return ""
 
+    def local(self):
+        return json.loads(self.read(f"{self.w}/db.json"))["local"]
+
+    def state(self):
+        return json.loads(self.read(f"{self.root}/var/lib/sunshine/sources.json") or "{}")
+
+    def only(self, name, local, **repos):
+        """One preinstalled package, with these repository contents."""
+        self.names(name)
+        self.db["local"] = {name: local}
+        self.db["repos"]["extra"].update(repos.get("extra", {})); self.db["repos"]["chaotic-aur"].update(repos.get("chaotic", {}))
+        self.save_db()
+
     def test_offline_keeps_everything(self):
         self.write(f"{self.w}/offline", "")
         r = self.tool("apply"); self.assertEqual(r.returncode, 0); self.assertIn("offline", r.stdout)
@@ -43,23 +133,76 @@ class Sources(unittest.TestCase):
 
     def test_hands_over_without_downgrading_and_holds_against_sunshine_repo(self):
         r = self.tool("apply"); self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("wlogout: now from chaotic-aur (1.3-1)", r.stdout)
-        self.assertIn("older than the installed", r.stdout)                  # gtkmm is not downgraded
-        self.assertEqual(self.read(f"{self.w}/v-gtkmm"), "3.9-2")
-        self.assertNotIn("BAD", self.read(f"{self.w}/log"))                  # never from [sunshine]
+        self.assertIn("wlogout: now wlogout from chaotic-aur (1.3-1)", r.stdout, r.stderr)
+        self.assertIn("older than installed", r.stdout)                      # gtkmm is not downgraded
+        self.assertEqual(self.local()["gtkmm"]["version"], "3.9-2")
+        self.assertNotIn("sunshine/", self.read(f"{self.w}/log"))            # never from [sunshine]
         conf = self.read(f"{self.root}/etc/pacman.conf")
         self.assertIn("IgnorePkg = wlogout", conf); self.assertNotIn("gtkmm", conf); self.assertIn("HoldPkg = pacman", conf)
-        with open(f"{self.root}/var/lib/sunshine/sources.json") as f:
-            state = json.load(f)
-        self.assertEqual(sorted(state), ["wlogout"])
-        self.tool("apply"); self.assertEqual(self.read(f"{self.root}/etc/pacman.conf").count("IgnorePkg"), 1)   # repeated: one block
+        self.assertEqual(sorted(self.state()), ["wlogout"])
+        self.tool("apply"); self.assertEqual(self.read(f"{self.root}/etc/pacman.conf").count("IgnorePkg"), 1)
+
+    def test_unsynced_database_fails_closed(self):
+        os.remove(f"{self.w}/dbpath/sync/extra.db")
+        r = self.tool("apply"); self.assertIn("no synced database", r.stdout); self.assertEqual(self.state(), {})
+
+    def test_variant_with_another_name_is_swapped_and_remembered(self):
+        self.only("zen-browser", pkg("1.2-1"),
+                  chaotic={"zen-browser-bin": pkg("1.3-1", provides=["zen-browser=1.3"], conflicts=["zen-browser"])})
+        r = self.tool("apply")
+        self.assertIn("zen-browser: now zen-browser-bin from chaotic-aur", r.stdout, r.stderr)
+        self.assertIn("--ask=4 chaotic-aur/zen-browser-bin", self.read(f"{self.w}/log"))
+        self.assertEqual(self.state()["zen-browser"]["package"], "zen-browser-bin")
+        self.assertIn("zen-browser-bin", self.tool("status").stdout)
+
+    def test_swap_that_would_remove_something_else_is_refused(self):
+        self.only("zen-browser", pkg("1.2-1"), chaotic={"zen-browser-bin": pkg("1.3-1", provides=["zen-browser"], conflicts=["zen-browser", "other"])})
+        self.db["local"]["other"] = pkg("1-1"); self.save_db()
+        r = self.tool("apply")
+        self.assertIn("would also remove other", r.stdout, r.stderr); self.assertEqual(self.read(f"{self.w}/log"), "")
+
+    def test_swap_without_conflict_is_left_to_the_user(self):
+        self.only("zen-browser", pkg("1.2-1"), chaotic={"zen-browser-bin": pkg("1.3-1", provides=["zen-browser"])})
+        r = self.tool("apply")
+        self.assertIn("declares no conflict", r.stdout, r.stderr); self.assertEqual(self.read(f"{self.w}/log"), "")
+
+    def aur(self, name, url, **kw):
+        Aur.packages[name] = {"Name": name, "PackageBase": name, "Version": "1.3-1", "URL": url, "Maintainer": "m", "OutOfDate": None, **kw}
+
+    def test_aur_needs_matching_url_and_alias_data_supplies_it(self):
+        self.only("zen-browser", pkg("1.2-1", url="https://zen-browser.app"))
+        self.aur("zen-browser", "https://github.com/zen-browser/desktop")
+        self.assertIn("does not match the known upstream", self.tool("plan").stdout)
+        self.names('zen-browser', extra='url_aliases = ["https://github.com/zen-browser/desktop"]\n')
+        r = self.tool("plan"); self.assertIn("-> aur/zen-browser 1.3-1", r.stdout, r.stderr)
+
+    def test_renamed_or_removed_package_stays(self):
+        self.only("oldname", pkg("1-1"), extra={"newname": pkg("2-1", provides=["oldname"], conflicts=["oldname"])})
+        r = self.tool("apply")
+        self.assertIn("preinstalled copy stays: no source has it", r.stdout, r.stderr); self.assertEqual(self.read(f"{self.w}/log"), "")
+
+    def test_aur_outage_blocks_the_git_fallback(self):
+        self.only("mytool", pkg("1-1"))
+        self.names("mytool", extra='git = "https://github.com/o/p.git"\n')
+        r = self.tool("plan"); self.assertIn("-> git/mytool", r.stdout, r.stderr)
+        env_server, type(self).server = type(self).server, type("S", (), {"server_port": 1})()
+        try:
+            self.assertIn("stays: query of aur failed", self.tool("plan").stdout)
+        finally:
+            type(self).server = env_server
+
+    def test_review_approval_records_only_a_full_commit(self):
+        self.aur("thing", "https://github.com/o/p")
+        self.assertEqual(self.tool("review", "thing", "--approve", "abc").returncode, 1)
+        self.assertEqual(self.tool("review", "thing", "--approve", "a" * 40).returncode, 0)
+        self.assertEqual(json.loads(self.read(f"{self.root}/var/lib/sunshine/reviewed.json")), {"thing": "a" * 40})
 
     def test_kept_packages_are_installed_and_leftovers_stay_listed(self):
         os.makedirs(f"{self.root}/var/lib/sunshine")
         self.write(f"{self.root}/var/lib/sunshine/wanted-packages", "wlogout\nnowhere\n--evil\n")
-        os.remove(f"{self.w}/v-wlogout")
+        del self.db["local"]["wlogout"]; self.save_db()
         self.tool("apply")
-        self.assertEqual(self.read(f"{self.w}/v-wlogout").strip(), "1.3-1")
+        self.assertEqual(self.local()["wlogout"]["version"], "1.3-1")
         self.assertEqual(self.read(f"{self.root}/var/lib/sunshine/wanted-packages"), "nowhere\n")
 
     def test_missing_packages_are_ignored(self):

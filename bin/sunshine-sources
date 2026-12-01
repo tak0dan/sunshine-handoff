@@ -4,10 +4,12 @@
 The image ships some packages Sunshine built itself, so that installing works without a network. They are listed in
 /usr/share/sunshine/preinstalled.toml. With the internet (during installation, otherwise at the first update) each one is installed again from
 its corresponding source, never from the [sunshine] repository: an official repository, then Chaotic-AUR, then the AUR, then its own git
-repository. From then on it is updated from there. A package that cannot be fetched or built stays as it is and is tried again later.
+repository. A variant (name-bin, name-git, ...) counts when it is the same program: outside the official repositories it must provide the base
+name and name a known upstream URL. That does not prove what it builds, so an AUR recipe is built only after someone reviewed it. From then on it is updated from there. A package that cannot be fetched or built stays as it is and is tried again later.
 
 sunshine-sources status [--json]      every preinstalled package, where it comes from now
-sunshine-sources plan                 what would happen (changes nothing)
+sunshine-sources plan [--explain]     what would happen (changes nothing)
+sunshine-sources review NAME [--approve COMMIT]  show an AUR recipe and approve exactly that commit (root to record)
 sunshine-sources apply [--user NAME]  hand over the packages still preinstalled (root; AUR and git builds run as NAME)
 sunshine-sources update [--user NAME] bring handed-over packages up to date from their sources
 """
@@ -21,11 +23,16 @@ import sys
 import tempfile
 import time
 import tomllib
-import urllib.request
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib", "sunshine-handoff"))
+import pkgquery  # noqa: E402
+import variants  # noqa: E402
 
 ROOT = os.environ.get("SUNSHINE_ROOT", "")
 LIST = os.environ.get("SUNSHINE_PREINSTALLED", ROOT + "/usr/share/sunshine/preinstalled.toml")
 STATE = ROOT + "/var/lib/sunshine/sources.json"
+REVIEWED = ROOT + "/var/lib/sunshine/reviewed.json"     # {AUR package base: reviewed commit}
+PREFS = ROOT + "/etc/sunshine/sources.toml"             # the administrator's choices; optional
 PACMAN_CONF = ROOT + "/etc/pacman.conf"
 AUR = os.environ.get("SUNSHINE_AUR_URL", "https://aur.archlinux.org")
 REPOS = ["core", "extra", "multilib", "chaotic-aur"]        # never [sunshine]: that is the point
@@ -49,20 +56,21 @@ def load_list():
         return tomllib.load(f).get("package", [])
 
 
-def load_state():
+def load_state(path=None):
     try:
-        with open(STATE) as f:
+        with open(path or STATE) as f:
             return json.load(f)
     except (OSError, ValueError):
         return {}
 
 
-def save_state(state):
-    os.makedirs(os.path.dirname(STATE), exist_ok=True)
-    with open(STATE + ".new", "w") as f:
+def save_state(state, path=None):
+    path = path or STATE
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".new", "w") as f:
         json.dump(state, f, indent=2, sort_keys=True)
         f.write("\n")
-    os.replace(STATE + ".new", STATE)
+    os.replace(path + ".new", path)
 
 
 def installed_version(name):
@@ -86,26 +94,162 @@ def repo_version(name):
     return None
 
 
-def aur_info(name):
+def new_query():
+    return pkgquery.PacmanAurQuery(AUR)
+
+
+def aur_info(name, query=None):
     try:
-        with urllib.request.urlopen(f"{AUR}/rpc/v5/info?arg[]={name}", timeout=30) as r:
-            results = json.load(r).get("results", [])
-    except Exception:
+        return (query or new_query()).aur_fetch([name]).get(name)
+    except pkgquery.QueryError:
         return None
-    return results[0] if results else None
 
 
-def resolve(entry):
-    """(source, version or None) for a preinstalled package, or None when no source can be reached."""
-    found = repo_version(entry["name"])
-    if found:
-        return found
-    info = aur_info(entry["name"])
-    if info:
-        return "aur", info.get("Version")
-    if entry.get("git"):
-        return "git", None
-    return None
+def local_info(*args):
+    r = run(["pacman", *args], env=dict(os.environ, LC_ALL="C"))
+    return [pkgquery.metadata(p) for p in pkgquery.parse_pacman_info(r.stdout)] if r.returncode == 0 else []
+
+
+def load_prefs(name):
+    """(Preferences, extra url_aliases) for one package: [defaults] then [package.NAME] of the optional preferences file."""
+    try:
+        with open(PREFS, "rb") as f:
+            data = tomllib.load(f)
+    except FileNotFoundError:
+        data = {}
+    merged = {**data.get("defaults", {}), **data.get("package", {}).get(name, {})}
+    prefs = variants.Preferences(preferred=tuple(merged.get("preferred", ())), pinned=merged.get("pinned"),
+                                 excluded=tuple(merged.get("excluded", ())), allow_prerelease=merged.get("allow_prerelease") is True)
+    return prefs, tuple(merged.get("url_aliases", ()))
+
+
+def resolve(entry, query=None):
+    """variants.Resolution for an installed preinstalled package."""
+    name = entry["name"]
+    query = query or new_query()
+    here = local_info("-Qi", name)
+    here = here[0] if here else {"version": installed_version(name), "url": None, "provides": []}
+    prefs, aliases = load_prefs(name)
+    git, version = entry.get("git"), here["version"]
+    # The version a git repository builds is only known after building it. build_and_install() refuses anything older than the installed
+    # package, which is the check the resolver asks for; so the installed version is handed in as the lower bound.
+    installed = variants.Installed(name, version, here["url"], tuple(here["provides"]),
+                                   tuple(entry.get("url_aliases", ())) + aliases, git, version if git else None)
+    return variants.resolve(installed, query, prefs)
+
+
+def why_not(resolution):
+    """One line on why nothing was chosen."""
+    parts = list(resolution.errors)
+    parts += [f"{r.source}/{r.name}: {r.reason}" for r in resolution.rejected if r.code != "different-program"]
+    text = "; ".join(parts[:4]) or "no source has it"
+    return "".join(c if c.isprintable() else "?" for c in text)
+
+
+# ---------------------------------------------------------------- reviewing AUR recipes
+def printable(text):
+    return "".join(c if c.isprintable() or c in "\n\t" else f"\\x{ord(c):02x}" for c in text)
+
+
+def show_recipe(repo, commit):
+    """Print every file of the checkout: install scripts and patches are part of the recipe."""
+    for base, dirs, files in os.walk(repo):
+        dirs[:] = sorted(d for d in dirs if d != ".git")
+        for f in sorted(files):
+            full = os.path.join(base, f)
+            print(f"----- {printable(os.path.relpath(full, repo))}")
+            if os.path.islink(full):
+                print(f"(symbolic link to {printable(os.readlink(full))})")
+                continue
+            with open(full, "rb") as h:
+                data = h.read(200001)
+            if b"\0" in data or len(data) > 200000:
+                print(f"(binary or very large file, {os.path.getsize(full)} bytes: NOT shown)")
+            else:
+                print(printable(data.decode("utf-8", "replace")))
+    print(f"----- commit {commit}", flush=True)
+
+
+def ask(question):
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return False
+    try:
+        return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
+def approve(base, commit):
+    reviewed = load_state(REVIEWED)
+    reviewed[base] = commit
+    save_state(reviewed, REVIEWED)
+
+
+def review(name, commit):
+    info = aur_info(name)
+    if not info:
+        print(f"{name}: not found in the AUR, or the AUR cannot be reached", file=sys.stderr)
+        return 1
+    base = info.get("PackageBase") or name
+    if not valid_name(base):
+        print("the AUR returned an invalid package base", file=sys.stderr)
+        return 1
+    if commit:
+        if not re.fullmatch(r"[0-9a-f]{40}", commit):
+            print("--approve needs the full 40 character commit id", file=sys.stderr)
+            return 1
+        approve(base, commit)
+        print(f"{base}: commit {commit} approved")
+        return 0
+    with tempfile.TemporaryDirectory(prefix="sunshine-review-") as work:
+        r = run(["git", "clone", "--depth", "1", "-q", f"{AUR}/{base}.git", f"{work}/repo"], timeout=600)
+        head = run(["git", "-c", f"safe.directory={work}/repo", "-C", f"{work}/repo", "rev-parse", "HEAD"]).stdout.strip()
+        if r.returncode or not head:
+            print(f"{base}: could not fetch the recipe", file=sys.stderr)
+            return 1
+        show_recipe(f"{work}/repo", head)
+    if ask(f"Approve building {base} at this commit?"):
+        approve(base, head)
+        print("approved")
+    else:
+        print(f"to approve it: sudo sunshine-sources review {name} --approve {head}")
+    return 0
+
+
+def valid_name(name):
+    return bool(re.fullmatch(r"[a-z0-9@_+][a-z0-9@._+-]{0,127}", name or ""))
+
+
+# ---------------------------------------------------------------- replacing one package by a differently named one
+def swap_args(old, new):
+    """(extra pacman arguments, None) or (None, reason) for installing `new` (metadata) in place of `old` (a different name).
+    Only a replacement that declares a conflict with the old package is automatic, and only when it would remove nothing else:
+    --ask=4 answers yes to pacman's "remove the conflicting package?" question, whichever package that is."""
+    here = {p["name"]: p for p in local_info("-Qi")}
+    if old not in here:
+        return None, "the installed packages cannot be read"
+
+    def targets(pkg):
+        out = {pkg["name"]: pkg["version"]}
+        for dep in pkg["provides"]:
+            n, _, ver = dep.partition("=")
+            out.setdefault(n, ver or None)
+        return out
+
+    def hits(conflict, offered):
+        parsed = variants._parse_dep(conflict)
+        if not parsed or parsed[0] not in offered:
+            return False
+        n, op, ver = parsed
+        return op is None or (offered[n] is not None and variants._version_satisfies(offered[n], op, ver))
+
+    removed = {other for other, pkg in here.items() if other != new["name"]
+               and (any(hits(c, targets(pkg)) for c in new["conflicts"]) or any(hits(c, targets(new)) for c in pkg["conflicts"]))}
+    if removed - {old}:
+        return None, f"installing {new['name']} would also remove {', '.join(sorted(removed - {old}))}: swap it by hand"
+    if old not in removed:
+        return None, f"{new['name']} declares no conflict with {old}: swap it by hand"
+    return ["--ask=4"], None
 
 
 # ---------------------------------------------------------------- building as an ordinary user
@@ -118,8 +262,11 @@ def srcinfo_deps(text):
     return deps
 
 
-def build_and_install(name, url, subdir, user, current):
+def build_and_install(name, url, subdir, user, current, old=None, reviewed_base=None):
+    """Build `url` as `user` and install the package called `name`, replacing `old`. reviewed_base: an AUR recipe, which must be approved."""
     account = pwd.getpwnam(user)
+    if account.pw_uid == 0:
+        return False, "packages are never built as root"
     work = tempfile.mkdtemp(prefix=f"sunshine-src-{name}-", dir="/var/tmp")
     os.chown(work, account.pw_uid, account.pw_gid)
     as_user = ["runuser", "-u", user, "--", "env", f"HOME={work}", f"PKGDEST={work}/out", f"BUILDDIR={work}/build", f"SRCDEST={work}/src", f"CARGO_HOME={work}/cargo"]
@@ -128,6 +275,14 @@ def build_and_install(name, url, subdir, user, current):
         if r.returncode:
             return False, f"could not fetch {url}"
         where = f"{work}/repo/{subdir}" if subdir else f"{work}/repo"
+        if reviewed_base:      # before makepkg: even --printsrcinfo executes the PKGBUILD
+            commit = run(as_user + ["git", "-C", f"{work}/repo", "rev-parse", "HEAD"]).stdout.strip()
+            if not commit or load_state(REVIEWED).get(reviewed_base) != commit:
+                if commit and sys.stdin.isatty() and sys.stdout.isatty():
+                    show_recipe(f"{work}/repo", commit)
+                if not (commit and ask(f"Build and install the AUR package {name} from this recipe?")):
+                    return False, f"the AUR recipe waits for review: sudo sunshine-sources review {name}"
+                approve(reviewed_base, commit)
         info = run(as_user + ["makepkg", "--printsrcinfo"], cwd=where, timeout=120)
         if info.returncode:
             return False, "no usable PKGBUILD"
@@ -142,41 +297,68 @@ def build_and_install(name, url, subdir, user, current):
         log(f"  {name}: building from {url} (this can take a while)")
         b = run(as_user + ["makepkg", "-f", "--noconfirm", "--skippgpcheck", "--nocheck"], cwd=where, timeout=BUILD_TIMEOUT)
         if b.returncode:
-            return False, "the build failed: " + (b.stdout + b.stderr).strip().splitlines()[-1][:200]
+            return False, "the build failed: " + ((b.stdout + b.stderr).strip().splitlines() or ["no output"])[-1][:200]
         built = [os.path.join(f"{work}/out", f) for f in os.listdir(f"{work}/out") if ".pkg.tar" in f and not f.endswith(".sig")]
-        mine = [p for p in built if os.path.basename(p).startswith(name + "-") and "-debug-" not in p]
+        # the name inside the package decides, not the file name ("foo-bin-1-1..." also starts with "foo-")
+        mine = [(p, m) for p in built for m in local_info("-Qip", p)[:1] if m["name"] == name]
         if not mine:
             return False, "the build produced no package of that name"
-        version = run(["pacman", "-Qp", mine[0]]).stdout.split()
-        version = version[1] if len(version) == 2 else ""
+        path, meta = mine[0]
+        version = meta["version"] or ""
         if current and version and older(version, current):
             return False, f"the source offers {version}, older than the installed {current}: kept"
-        u = run(["pacman", "-U", "--noconfirm", mine[0]], timeout=900)
+        extra = []
+        if old and old != name:
+            extra, reason = swap_args(old, meta)
+            if reason:
+                return False, reason
+        u = run(["pacman", "-U", "--noconfirm", *extra, path], timeout=900)
         return (u.returncode == 0), (version if u.returncode == 0 else "pacman could not install the built package")
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
 
-def take_from(entry, source, version, user, current):
-    """Install the package from its source. Returns (ok, version or reason)."""
+def take_from(entry, source, version, user, current, package=None, query=None):
+    """Install `package` (default: the same name) from its source. Returns (ok, version or reason)."""
     name = entry["name"]
+    package = package or name
+    old = name if current and package != name else None
+    if old:
+        was_dep = run(["pacman", "-Qdq", old]).returncode == 0
     if source in REPOS:
         if current and version and older(version, current):
             return False, f"[{source}] has {version}, older than the installed {current}: kept for now"
-        r = run(["pacman", "-S", "--noconfirm", f"{source}/{name}"], timeout=1800)
-        return (r.returncode == 0), (version if r.returncode == 0 else "pacman could not install it")
-    if not user:
+        extra = []
+        if old:
+            new = local_info("-Si", f"{source}/{package}")
+            if not new:
+                return False, f"[{source}] gives no information on {package}"
+            extra, reason = swap_args(old, new[0])
+            if reason:
+                return False, reason
+        r = run(["pacman", "-S", "--noconfirm", *extra, f"{source}/{package}"], timeout=1800)
+        ok, detail = (r.returncode == 0), (version if r.returncode == 0 else "pacman could not install it")
+    elif not user:
         return False, "building needs an ordinary user account (none yet)"
-    if source == "aur":
-        return build_and_install(name, f"{AUR}/{name}.git", "", user, current)
-    return build_and_install(name, entry["git"], entry.get("subdir", ""), user, current)
+    elif source == "aur":
+        info = aur_info(package, query)
+        base = (info or {}).get("PackageBase") or ""
+        if not valid_name(base):
+            return False, "the AUR cannot be reached or no longer has it"
+        ok, detail = build_and_install(package, f"{AUR}/{base}.git", "", user, current, old, reviewed_base=base)
+    else:
+        ok, detail = build_and_install(package, entry["git"], entry.get("subdir", ""), user, current, old)
+    if ok and old and was_dep:
+        run(["pacman", "-D", "--asdeps", package])
+    return ok, detail
 
 
 # ---------------------------------------------------------------- [sunshine] must not take handed-over packages back
 def update_hold(state):
     """pacman would replace a handed-over package with a newer copy in [sunshine]: such names are held and updated here instead."""
     listed = set(run(["pacman", "-Slq", "sunshine"]).stdout.split())
-    held = sorted(n for n, s in state.items() if s.get("source") not in (None, "sunshine") and n in listed)
+    names = {s.get("package", n) for n, s in state.items() if s.get("source") not in (None, "sunshine")}
+    held = sorted(names & listed)
     try:
         with open(PACMAN_CONF) as f:
             text = f.read()
@@ -214,6 +396,15 @@ def online():
 WANTED = ROOT + "/var/lib/sunshine/wanted-packages"
 
 
+def find_exact(name, query):
+    """(source, version) of exactly this name: for a package the user chose, of which no installed copy exists to compare with."""
+    found = repo_version(name)
+    if found:
+        return found
+    info = aur_info(name, query)
+    return ("aur", info.get("Version")) if info else None
+
+
 def install_wanted(user):
     """Packages the user chose to keep during an upgrade that could not be installed then (AUR, or no network)."""
     try:
@@ -228,7 +419,7 @@ def install_wanted(user):
     for name in names:
         if installed_version(name):
             continue
-        found = resolve({"name": name})
+        found = find_exact(name, new_query())
         if not found:
             log(f"  {name}: not found in the repositories or the AUR"); left.append(name)
             continue
@@ -259,22 +450,34 @@ def apply(user):
         log(f"offline: {len(todo)} preinstalled package(s) stay as they are and are handed over at the next update")
         return 0
     run(["pacman", "-Sy", "--noconfirm"], timeout=600)
-    left = 0
+    left, query = 0, new_query()
     for e in todo:
         name = e["name"]
-        found = resolve(e)
-        if not found:
-            log(f"  {name}: no source reachable: the preinstalled copy stays"); left += 1
+        try:
+            res = resolve(e, query)
+        except (ValueError, TypeError, tomllib.TOMLDecodeError) as err:
+            log(f"  {name}: cannot be resolved ({err}): the preinstalled copy stays"); left += 1
             continue
-        source, version = found
-        ok, detail = take_from(e, source, version, user, installed_version(name))
+        if not res.chosen:
+            log(f"  {name}: the preinstalled copy stays: {why_not(res)}"); left += 1
+            continue
+        c = res.chosen
+        source, version = c.source, c.version
+        if source == variants.OFFICIAL or source == variants.CHAOTIC:
+            source = query.repo_of(source, c.name)
+        if source == "git":
+            version = None
+        for warning in c.warnings:
+            log(f"  {name}: note: {warning}")
+        ok, detail = take_from(e, source, version, user, installed_version(name), c.name, query)
         if ok:
-            state[name] = {"source": source, "version": installed_version(name), "since": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+            state[name] = {"source": source, "package": c.name, "url": c.url, "version": installed_version(c.name),
+                           "since": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
             save_state(state)
-            log(f"  {name}: now from {source} ({state[name]['version']})")
+            log(f"  {name}: now {c.name} from {source} ({state[name]['version']})")
         else:
             left += 1
-            log(f"  {name}: {source}: {detail}. The preinstalled copy stays; it is tried again at the next update.")
+            log(f"  {name}: {source}/{c.name}: {detail}. The preinstalled copy stays; it is tried again at the next update.")
     update_hold(state)
     log(f"handed over: {len(todo) - left} of {len(todo)}")
     return 0
@@ -287,30 +490,38 @@ def update(user):
         log("offline: packages from other sources are updated next time")
         return 0
     for name, s in sorted(state.items()):
-        current = installed_version(name)
+        package = s.get("package", name)
+        current = installed_version(package)
         if not current:
             continue                      # the user removed it
         source = s.get("source")
         if source in REPOS:
-            found = repo_version(name)
-            if found and older(current, found[1]):
-                r = run(["pacman", "-S", "--noconfirm", f"{found[0]}/{name}"], timeout=1800)
-                log(f"  {name}: {current} -> {found[1]} from {found[0]}" if r.returncode == 0 else f"  {name}: update from {found[0]} failed")
+            found = repo_version(package)
+            if not found:
+                log(f"  {package}: no repository has it any more (removed or renamed): the installed copy stays")
+            elif older(current, found[1]):
+                r = run(["pacman", "-S", "--noconfirm", f"{found[0]}/{package}"], timeout=1800)
+                log(f"  {package}: {current} -> {found[1]} from {found[0]}" if r.returncode == 0 else f"  {package}: update from {found[0]} failed")
         elif source == "aur":
-            info = aur_info(name)
-            if info and older(current, info.get("Version", current)):
-                ok, detail = take_from(entries.get(name, {"name": name}), "aur", info.get("Version"), user, current)
-                log(f"  {name}: updated from the AUR ({detail})" if ok else f"  {name}: AUR update waits: {detail}")
+            query = new_query()
+            info = aur_info(package, query)
+            if not info:
+                log(f"  {package}: the AUR does not have it (removed, renamed or unreachable): the installed copy stays")
+            elif s.get("url") and variants.normalize_url(info.get("URL")) != variants.normalize_url(s["url"]):
+                log(f"  {package}: its upstream URL in the AUR changed to {printable(str(info.get('URL')))!s}: not updated, check it by hand")
+            elif older(current, info.get("Version", current)):
+                ok, detail = take_from({"name": package}, "aur", info.get("Version"), user, current, package, query)
+                log(f"  {package}: updated from the AUR ({detail})" if ok else f"  {package}: AUR update waits: {detail}")
         elif source == "git" and name in entries:
             ref = run(["git", "ls-remote", entries[name]["git"], "HEAD"], timeout=60).stdout.split()
             if ref and ref[0] != s.get("commit"):
                 if s.get("commit"):
-                    ok, detail = take_from(entries[name], "git", None, user, current)
-                    log(f"  {name}: rebuilt from git ({detail})" if ok else f"  {name}: git update waits: {detail}")
+                    ok, detail = take_from(entries[name], "git", None, user, current, package)
+                    log(f"  {package}: rebuilt from git ({detail})" if ok else f"  {package}: git update waits: {detail}")
                     if not ok:
                         continue
                 s["commit"] = ref[0]
-        s["version"] = installed_version(name)
+        s["version"] = installed_version(package)
         save_state(state)
     update_hold(state)
     return 0
@@ -325,17 +536,30 @@ def main(argv):
             return 1
         user = user or default_user()
         return apply(user) if cmd == "apply" else update(user)
+    if cmd == "review" and len(argv) > 1:
+        commit = argv[argv.index("--approve") + 1] if "--approve" in argv[:-1] else None
+        if "--approve" in argv and not commit:
+            print(__doc__); return 2
+        if commit and os.geteuid() != 0 and not ROOT:
+            print("run with sudo", file=sys.stderr); return 1
+        return review(argv[1], commit)
     state = load_state()
     rows = []
     for e in load_list():
-        have = installed_version(e["name"])
+        s = state.get(e["name"], {})
+        package = s.get("package", e["name"])
+        have = installed_version(package)
         if have:
-            rows.append({"name": e["name"], "version": have, "source": state.get(e["name"], {}).get("source", "preinstalled")})
+            rows.append({"name": package, "preinstalled_as": e["name"], "version": have, "source": s.get("source", "preinstalled")})
     if cmd == "plan":
+        entries, query = {e["name"]: e for e in load_list()}, new_query()
         for r in rows:
             if r["source"] == "preinstalled":
-                found = resolve(next(e for e in load_list() if e["name"] == r["name"]))
-                print(f"  {r['name']:<44} -> {found[0] + (' ' + found[1] if found and found[1] else '') if found else 'no source reachable (stays)'}")
+                res = resolve(entries[r["name"]], query)
+                c = res.chosen
+                print(f"  {r['name']:<44} -> " + (f"{c.source}/{c.name}" + ("" if c.source == "git" else f" {c.version}") if c else "stays: " + why_not(res)))
+                if "--explain" in argv:
+                    print(res.explain())
         return 0
     if cmd == "status":
         if "--json" in argv:
