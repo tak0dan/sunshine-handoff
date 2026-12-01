@@ -1,5 +1,4 @@
-import json, os, subprocess, sys, tempfile, threading, unittest, urllib.parse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json, os, subprocess, sys, tempfile, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__)); TOOL = os.path.join(HERE, "..", "bin", "sunshine-sources")
 
@@ -45,33 +44,11 @@ def pkg(version, url="https://github.com/o/p", provides=(), conflicts=()):
     return {"version": version, "url": url, "provides": list(provides), "conflicts": list(conflicts)}
 
 
-class Aur(BaseHTTPRequestHandler):
+class Aur:
     packages = {}
-
-    def log_message(self, *a):
-        pass
-
-    def do_GET(self):
-        u = urllib.parse.urlsplit(self.path)
-        if "/search/" in u.path:
-            term = u.path.rsplit("/", 1)[1]
-            hits = [p for n, p in self.packages.items() if term in n]
-        else:
-            hits = [self.packages[n] for n in urllib.parse.parse_qs(u.query).get("arg[]", []) if n in self.packages]
-        self.send_response(200); self.end_headers()
-        self.wfile.write(json.dumps({"type": "multiinfo", "results": hits}).encode())
 
 
 class Sources(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Aur)
-        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.server.shutdown(); cls.server.server_close()
-
     def setUp(self):
         Aur.packages = {}
         self.w = tempfile.mkdtemp(); self.root = f"{self.w}/r"; self.bin = f"{self.w}/bin"
@@ -102,8 +79,11 @@ class Sources(unittest.TestCase):
         self.write(f"{self.bin}/{n}", body); os.chmod(f"{self.bin}/{n}", 0o755)
 
     def tool(self, *a):
+        with open(f"{self.w}/aur.json", "w") as f:
+            json.dump(Aur.packages, f)
         env = dict(os.environ, SUNSHINE_ROOT=self.root, SUNSHINE_PREINSTALLED=f"{self.w}/list.toml", FAKE_W=self.w,
-                   SUNSHINE_AUR_URL=f"http://127.0.0.1:{self.server.server_port}", PATH=f"{self.bin}:{os.environ['PATH']}")
+                   SUNSHINE_AUR_URL="http://aur.test", PYTHONPATH=os.path.join(HERE, "fixtures"),
+                   PATH=f"{self.bin}:{os.environ['PATH']}")
         return subprocess.run([sys.executable, TOOL, *a], capture_output=True, text=True, env=env, timeout=120)
 
     def read(self, p):
@@ -185,11 +165,8 @@ class Sources(unittest.TestCase):
         self.only("mytool", pkg("1-1"))
         self.names("mytool", extra='git = "https://github.com/o/p.git"\n')
         r = self.tool("plan"); self.assertIn("-> git/mytool", r.stdout, r.stderr)
-        env_server, type(self).server = type(self).server, type("S", (), {"server_port": 1})()
-        try:
-            self.assertIn("stays: query of aur failed", self.tool("plan").stdout)
-        finally:
-            type(self).server = env_server
+        self.write(f"{self.w}/aur-offline", "offline")
+        self.assertIn("stays: query of aur failed", self.tool("plan").stdout)
 
     def test_review_approval_records_only_a_full_commit(self):
         self.aur("thing", "https://github.com/o/p")
