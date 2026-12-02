@@ -1,5 +1,7 @@
 # sunshine-handoff
 
+Current version: 0.4.0.
+
 Sunshine packages yield to mainstream ones (migration design, section 6.4). `data/package-map.toml` is the one list of Sunshine-supplied
 components and their repository or AUR counterparts. When a counterpart is installed, `sunshine-handoff` sets Sunshine's unpackaged copies
 aside (they would shadow the real package), records it in `/var/lib/sunshine/handoff.json`, and `sunshine-toolsync` refuses to write those
@@ -31,4 +33,8 @@ with `IgnorePkg`. `sunshine-sources update` (run by `sunshine-update`) updates h
 Optional administrator choices, `/etc/sunshine/sources.toml`: `[defaults]` and `[package.NAME]` with `preferred`, `pinned`, `excluded`,
 `allow_prerelease`, `url_aliases`.
 
-`sunshine-sources status | plan [--explain] | review | apply | update`. Tests: `tests/run.sh`.
+`sunshine-sources status | plan [--explain] | review | apply | update`. Tests: `tests/run.sh` (fixtures; they do not contact the live AUR).
+
+## Licence
+
+Code: GPL-3.0-or-later, see [LICENSE](LICENSE).
