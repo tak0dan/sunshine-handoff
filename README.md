@@ -35,6 +35,19 @@ Optional administrator choices, `/etc/sunshine/sources.toml`: `[defaults]` and `
 
 `sunshine-sources status | plan [--explain] | review | apply | update`. Tests: `tests/run.sh` (fixtures; they do not contact the live AUR).
 
+## Packaging policy and this tool
+
+Sunshine OS follows an upstream-first policy: a package that exists upstream (official repositories, Chaotic-AUR, AUR) keeps its upstream
+name, `sunshine-*` names are only for Sunshine-specific tools, and `[sunshine]` is treated as part of the AUR side and is the **last**
+repository in `pacman.conf` (core, extra, multilib, chaotic-aur, optional repositories chosen with `sunshine-repos`, then sunshine).
+Consequences for this tool:
+
+- pacman takes a package from the first repository that has it, so an upstream-named package in `[sunshine]` can no longer shadow the
+  official one. The hand-over matters less than before, and the map keeps only components whose upstream counterpart really exists.
+- The `IgnorePkg` hold (`sunshine-sources`) stays: it still protects packages that were built from the AUR or git (they are in no sync
+  database) from being replaced by a newer copy in `[sunshine]`.
+- Editions and moons (`sunshine-edition-*`, `sunshine-moon-*`) are Sunshine-specific and are never handed over.
+
 ## Licence
 
 Code: GPL-3.0-or-later, see [LICENSE](LICENSE).
