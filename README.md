@@ -1,6 +1,6 @@
 # sunshine-handoff
 
-Current version: 0.4.0.
+Current version: 0.4.1.
 
 Sunshine packages yield to mainstream ones (migration design, section 6.4). `data/package-map.toml` is the one list of Sunshine-supplied
 components and their repository or AUR counterparts. When a counterpart is installed, `sunshine-handoff` sets Sunshine's unpackaged copies
@@ -29,6 +29,8 @@ is reviewed again, and unattended runs (installer) leave AUR packages waiting. G
 Builds run as an ordinary user (only dependencies and the finished package are installed as root); nothing is ever downgraded; a package
 that cannot be fetched or built stays as it is and is retried at the next update. Names the `[sunshine]` repository also carries are held
 with `IgnorePkg`. `sunshine-sources update` (run by `sunshine-update`) updates handed-over packages from their sources.
+If an image package was never installed, `apply` can also install it directly from its recorded git source, using the exact manifest name
+and subdirectory. Missing packages already handed over are not reinstalled.
 
 Optional administrator choices, `/etc/sunshine/sources.toml`: `[defaults]` and `[package.NAME]` with `preferred`, `pinned`, `excluded`,
 `allow_prerelease`, `url_aliases`.

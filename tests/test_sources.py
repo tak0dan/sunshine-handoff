@@ -1,6 +1,12 @@
-import json, os, subprocess, sys, tempfile, unittest
+import contextlib, importlib.machinery, importlib.util, io, json, os, subprocess, sys, tempfile, unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__)); TOOL = os.path.join(HERE, "..", "bin", "sunshine-sources")
+
+loader = importlib.machinery.SourceFileLoader("sunshine_sources", TOOL)
+spec = importlib.util.spec_from_loader(loader.name, loader)
+sources = importlib.util.module_from_spec(spec)
+loader.exec_module(sources)
 
 # A fake pacman over db.json: {"repos": {repo: {name: pkg}}, "local": {name: pkg}}; pkg = {version, url, provides, conflicts}
 FAKE_PACMAN = r'''#!/usr/bin/env python3
@@ -184,6 +190,74 @@ class Sources(unittest.TestCase):
 
     def test_missing_packages_are_ignored(self):
         self.assertNotIn("gone", self.tool("status").stdout)
+
+    def apply_with_stub_build(self, build):
+        env = dict(os.environ, FAKE_W=self.w, PATH=f"{self.bin}:{os.environ['PATH']}")
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(sources, "LIST", f"{self.w}/list.toml"), \
+             mock.patch.object(sources, "STATE", f"{self.root}/var/lib/sunshine/sources.json"), \
+             mock.patch.object(sources, "PREFS", f"{self.root}/etc/sunshine/sources.toml"), \
+             mock.patch.object(sources, "WANTED", f"{self.root}/var/lib/sunshine/wanted-packages"), \
+             mock.patch.object(sources, "PACMAN_CONF", f"{self.root}/etc/pacman.conf"), \
+             mock.patch.object(sources, "build_and_install", side_effect=build), \
+             contextlib.redirect_stdout(io.StringIO()):
+            return sources.apply("builder")
+
+    def test_missing_manifest_git_package_is_installed_and_remembered(self):
+        self.names("microtex", extra='git = "https://github.com/o/packages.git"\nsubdir = "microtex"\n')
+        with open(f"{self.w}/list.toml", "a") as f:
+            f.write('[[package]]\nname = "bibata"\ngit = "https://github.com/o/packages.git"\nsubdir = "themes/bibata"\n')
+        self.db["local"] = {}; self.save_db()
+        calls = []
+
+        def build(name, url, subdir, user, current, old):
+            calls.append((name, url, subdir, user, current, old))
+            db = json.loads(self.read(f"{self.w}/db.json"))
+            db["local"][name] = pkg("1-1")
+            self.write(f"{self.w}/db.json", json.dumps(db))
+            return True, "1-1"
+
+        self.assertEqual(self.apply_with_stub_build(build), 0)
+        self.assertEqual(calls, [("microtex", "https://github.com/o/packages.git", "microtex", "builder", None, None),
+                                 ("bibata", "https://github.com/o/packages.git", "themes/bibata", "builder", None, None)])
+        self.assertEqual(self.state()["microtex"]["source"], "git")
+        self.assertEqual(self.state()["microtex"]["version"], "1-1")
+        self.assertEqual(self.state()["bibata"]["package"], "bibata")
+        self.apply_with_stub_build(build)
+        self.assertEqual(len(calls), 2)
+        # A subsequently removed handed-over package is not reinstalled.
+        self.db["local"] = {}; self.save_db()
+        self.apply_with_stub_build(build)
+        self.assertEqual(len(calls), 2)
+
+    def test_missing_git_failure_is_retried_and_offline_does_not_build(self):
+        self.names("microtex", extra='git = "https://github.com/o/packages.git"\nsubdir = "microtex"\n')
+        self.db["local"] = {}; self.save_db()
+        build = mock.Mock(return_value=(False, "build failed"))
+        self.write(f"{self.w}/offline", "")
+        self.apply_with_stub_build(build)
+        build.assert_not_called()
+        os.remove(f"{self.w}/offline")
+        self.apply_with_stub_build(build)
+        self.assertEqual(self.state(), {})
+        self.apply_with_stub_build(build)
+        self.assertEqual(build.call_count, 2)
+
+    def test_missing_packages_require_a_safe_permitted_manifest_git_source(self):
+        self.names("nogit")
+        with open(f"{self.w}/list.toml", "a") as f:
+            f.write('[[package]]\nname = "unsafe"\ngit = "file:///untrusted"\n'
+                    '[[package]]\nname = "excluded"\ngit = "https://github.com/o/p.git"\n'
+                    '[[package]]\nname = "pinned"\ngit = "https://github.com/o/p.git"\n')
+        os.makedirs(f"{self.root}/etc/sunshine")
+        self.write(f"{self.root}/etc/sunshine/sources.toml",
+                   '[package.excluded]\nexcluded = ["git/excluded"]\n[package.pinned]\npinned = "aur/pinned"\n')
+        self.db["local"] = {}; self.save_db()
+        build = mock.Mock()
+        self.apply_with_stub_build(build)
+        build.assert_not_called()
+        self.assertEqual(self.state(), {})
+        self.assertEqual(self.read(f"{self.w}/log"), "")
 
 
 if __name__ == "__main__":

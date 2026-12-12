@@ -441,7 +441,7 @@ def install_wanted(user):
 def apply(user):
     install_wanted(user)
     entries, state = load_list(), load_state()
-    todo = [e for e in entries if e["name"] not in state and installed_version(e["name"])]
+    todo = [e for e in entries if e["name"] not in state and (installed_version(e["name"]) or e.get("git"))]
     if not todo:
         log("every preinstalled package already comes from its own source")
         update_hold(state)
@@ -453,6 +453,32 @@ def apply(user):
     left, query = 0, new_query()
     for e in todo:
         name = e["name"]
+        current = installed_version(name)
+        if not current:
+            # There is no installed metadata with which to identify a repository variant.
+            # Only the exact package and git source recorded in the image are trusted here.
+            try:
+                prefs, _ = load_prefs(name)
+                allowed = (valid_name(name) and isinstance(e.get("git"), str) and variants._safe_git_url(e["git"])
+                           and not isinstance(prefs.excluded, str) and not isinstance(prefs.preferred, str)
+                           and name not in prefs.excluded and f"git/{name}" not in prefs.excluded
+                           and prefs.pinned in (None, name, f"git/{name}"))
+            except (ValueError, TypeError, tomllib.TOMLDecodeError):
+                allowed = False
+            if not allowed:
+                log(f"  {name}: recorded git source is invalid or excluded; it is tried again at the next update.")
+                left += 1
+                continue
+            ok, detail = take_from(e, "git", None, user, None)
+            if ok:
+                state[name] = {"source": "git", "package": name, "url": e["git"], "version": installed_version(name),
+                               "since": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+                save_state(state)
+                log(f"  {name}: now {name} from git ({state[name]['version']})")
+            else:
+                left += 1
+                log(f"  {name}: git/{name}: {detail}. It is tried again at the next update.")
+            continue
         try:
             res = resolve(e, query)
         except (ValueError, TypeError, tomllib.TOMLDecodeError) as err:
@@ -469,7 +495,7 @@ def apply(user):
             version = None
         for warning in c.warnings:
             log(f"  {name}: note: {warning}")
-        ok, detail = take_from(e, source, version, user, installed_version(name), c.name, query)
+        ok, detail = take_from(e, source, version, user, current, c.name, query)
         if ok:
             state[name] = {"source": source, "package": c.name, "url": c.url, "version": installed_version(c.name),
                            "since": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
