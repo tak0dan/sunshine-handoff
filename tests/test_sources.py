@@ -202,6 +202,19 @@ class Sources(unittest.TestCase):
         self.assertEqual(self.state()["uni-pkg-git"]["source"], "aur"); self.assertNotIn("gtkmm", self.state())   # gtkmm: no adopt flag
         self.assertIn("IgnorePkg = uni-pkg-git", self.read(f"{self.root}/etc/pacman.conf"))
 
+    def test_a_build_is_skipped_when_the_recipe_is_what_is_installed(self):
+        same = sources.recipe_unchanged
+        src = "pkgbase = x\n\tpkgver = 2.0.6\n\tpkgrel = 2\npkgname = x\n"
+        self.assertTrue(same("t1", "t1", src, "", "2.0.6-2"))                     # the tree of the folder did not change
+        self.assertFalse(same("t2", "t1", src, "", "2.0.6-2"))                    # it did: build
+        self.assertTrue(same("t2", None, src, "", "2.0.6-2"))                     # no tree recorded yet: same version
+        self.assertFalse(same("t2", None, src, "", "2.0.6-1"))                    # another release number
+        self.assertFalse(same("t2", None, src, "", None))                         # nothing installed
+        vcs = "pkgbase = y\n\tpkgver = r1.abc\n\tpkgrel = 4\n"
+        self.assertTrue(same("t2", None, vcs, "pkgver() {\n  echo r9\n}\n", "r494.0e3707f-4"))   # VCS: only the release number
+        self.assertFalse(same("t2", None, vcs, "pkgver() {\n}\n", "r494.0e3707f-3"))
+        self.assertTrue(same("t2", None, "\tepoch = 1\n\tpkgver = 3\n\tpkgrel = 1\n", "", "1:3-1"))
+
     def test_missing_packages_are_ignored(self):
         self.assertNotIn("gone", self.tool("status").stdout)
 

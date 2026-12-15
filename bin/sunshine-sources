@@ -263,7 +263,28 @@ def srcinfo_deps(text):
     return deps
 
 
-def build_and_install(name, url, subdir, user, current, old=None, reviewed_base=None):
+UNCHANGED = "unchanged"        # what a build step returns when the installed package already is what the source would build
+LAST_TREE = None               # the git tree of the package folder at the last build or check: recorded, so the next update can compare
+
+
+def recipe_unchanged(tree, known_tree, srcinfo, pkgbuild, current):
+    """True when building would give the installed package again. A source that lives in a bigger repository changes its commit with every
+    push, so the commit says nothing: the tree of the package's own folder does. Without a recorded tree (first time), the version of the
+    recipe is compared with the installed one; for a VCS package (it computes its version while building) only the release number can be."""
+    if not current:
+        return False
+    if known_tree:
+        return tree == known_tree
+    field = lambda k: next(iter(re.findall(rf"^\s*{k} = (\S+)", srcinfo, re.M)), "")
+    ver, rel, epoch = field("pkgver"), field("pkgrel"), field("epoch")
+    if not ver or not rel:
+        return False
+    if re.search(r"^pkgver\(\)", pkgbuild, re.M):          # shortcut: a VCS package's real version is only known after the build; the release number stands in
+        return current.rsplit("-", 1)[-1] == rel
+    return current == (f"{epoch}:" if epoch else "") + f"{ver}-{rel}"
+
+
+def build_and_install(name, url, subdir, user, current, old=None, reviewed_base=None, known_tree=None, unchanged_ok=False):
     """Build `url` as `user` and install the package called `name`, replacing `old`. reviewed_base: an AUR recipe, which must be approved."""
     account = pwd.getpwnam(user)
     if account.pw_uid == 0:
@@ -287,6 +308,15 @@ def build_and_install(name, url, subdir, user, current, old=None, reviewed_base=
         info = run(as_user + ["makepkg", "--printsrcinfo"], cwd=where, timeout=120)
         if info.returncode:
             return False, "no usable PKGBUILD"
+        global LAST_TREE
+        LAST_TREE = run(["git", "-C", f"{work}/repo", "rev-parse", f"HEAD:{subdir}" if subdir else "HEAD^{tree}"]).stdout.strip() or None
+        try:
+            with open(f"{where}/PKGBUILD") as f:
+                recipe = f.read()
+        except OSError:
+            recipe = ""
+        if unchanged_ok and recipe_unchanged(LAST_TREE, known_tree, info.stdout, recipe, current):   # not when handing over: that is meant to replace the copy
+            return True, UNCHANGED
         deps = srcinfo_deps(info.stdout)
         if deps:
             # build and run dependencies from the repositories, installed by root; the build itself never has root
@@ -319,7 +349,7 @@ def build_and_install(name, url, subdir, user, current, old=None, reviewed_base=
         shutil.rmtree(work, ignore_errors=True)
 
 
-def take_from(entry, source, version, user, current, package=None, query=None):
+def take_from(entry, source, version, user, current, package=None, query=None, known_tree=None, unchanged_ok=False):
     """Install `package` (default: the same name) from its source. Returns (ok, version or reason)."""
     name = entry["name"]
     package = package or name
@@ -348,7 +378,8 @@ def take_from(entry, source, version, user, current, package=None, query=None):
             return False, "the AUR cannot be reached or no longer has it"
         ok, detail = build_and_install(package, f"{AUR}/{base}.git", "", user, current, old, reviewed_base=base)
     else:
-        ok, detail = build_and_install(package, entry["git"], entry.get("subdir", ""), user, current, old)
+        more = {"known_tree": known_tree, "unchanged_ok": True} if unchanged_ok else {}
+        ok, detail = build_and_install(package, entry["git"], entry.get("subdir", ""), user, current, old, **more)
     if ok and old and was_dep:
         run(["pacman", "-D", "--asdeps", package])
     return ok, detail
@@ -497,6 +528,8 @@ def apply(user):
             if ok:
                 state[name] = {"source": "git", "package": name, "url": e["git"], "version": installed_version(name),
                                "since": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+                if LAST_TREE:
+                    state[name]["tree"] = LAST_TREE
                 save_state(state)
                 log(f"  {name}: now {name} from git ({state[name]['version']})")
             else:
@@ -523,6 +556,8 @@ def apply(user):
         if ok:
             state[name] = {"source": source, "package": c.name, "url": c.url, "version": installed_version(c.name),
                            "since": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+            if source == "git" and LAST_TREE:
+                state[name]["tree"] = LAST_TREE
             save_state(state)
             log(f"  {name}: now {c.name} from {source} ({state[name]['version']})")
         else:
@@ -567,10 +602,15 @@ def update(user):
             ref = run(["git", "ls-remote", entries[name]["git"], "HEAD"], timeout=60).stdout.split()
             if ref and ref[0] != s.get("commit"):
                 if s.get("commit"):
-                    ok, detail = take_from(entries[name], "git", None, user, current, package)
-                    log(f"  {package}: rebuilt from git ({detail})" if ok else f"  {package}: git update waits: {detail}")
+                    ok, detail = take_from(entries[name], "git", None, user, current, package, known_tree=s.get("tree"), unchanged_ok=True)
+                    if ok and detail == UNCHANGED:
+                        log(f"  {package}: up to date (the recipe has not changed): not rebuilt")
+                    else:
+                        log(f"  {package}: rebuilt from git ({detail})" if ok else f"  {package}: git update waits: {detail}")
                     if not ok:
                         continue
+                    if LAST_TREE:
+                        s["tree"] = LAST_TREE
                 s["commit"] = ref[0]
         s["version"] = installed_version(package)
         save_state(state)
