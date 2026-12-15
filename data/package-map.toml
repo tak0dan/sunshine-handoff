@@ -5,7 +5,13 @@
 [[component]]
 id = "sunshine-store"
 mainstream = ["sunshine-store", "sunshine-store-git"]          # AUR (maintained upstream by tak0dan)
+adopt = true                                                    # [sunshine] only mirrors it: sunshine-sources takes its updates from the AUR
 bundled = ["/usr/local/bin/sunshine-store", "/usr/local/bin/sunshine-store-*", "/usr/local/share/applications/sunshine-store*.desktop"]
+
+[[component]]
+id = "uni"
+mainstream = ["uni-pkg", "uni-pkg-git"]                        # AUR (tak0dan): the engine of the store
+adopt = true
 
 [[component]]
 id = "windfall"

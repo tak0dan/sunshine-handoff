@@ -34,6 +34,7 @@ STATE = ROOT + "/var/lib/sunshine/sources.json"
 REVIEWED = ROOT + "/var/lib/sunshine/reviewed.json"     # {AUR package base: reviewed commit}
 PREFS = ROOT + "/etc/sunshine/sources.toml"             # the administrator's choices; optional
 PACMAN_CONF = ROOT + "/etc/pacman.conf"
+MAP = os.environ.get("SUNSHINE_PACKAGE_MAP", ROOT + "/usr/share/sunshine/package-map.toml")
 AUR = os.environ.get("SUNSHINE_AUR_URL", "https://aur.archlinux.org")
 REPOS = ["core", "extra", "multilib", "chaotic-aur"]        # never [sunshine]: that is the point
 BUILD_TIMEOUT = int(os.environ.get("SUNSHINE_BUILD_TIMEOUT", "2400"))
@@ -354,6 +355,28 @@ def take_from(entry, source, version, user, current, package=None, query=None):
 
 
 # ---------------------------------------------------------------- [sunshine] must not take handed-over packages back
+def adopt_installed():
+    """Packages whose real home is the AUR (`adopt = true` in package-map.toml) that are installed while [sunshine] also carries the name:
+    pacman would update them from the repository's copy, which is never newer than the AUR's. They become ours: held here, updated from
+    the AUR (reviewed like any recipe). A name an official repository has is left alone."""
+    try:
+        with open(MAP, "rb") as f:
+            comps = tomllib.load(f).get("component", [])
+    except (OSError, tomllib.TOMLDecodeError):
+        return
+    state, listed, added = load_state(), set(run(["pacman", "-Slq", "sunshine"]).stdout.split()), []
+    for c in comps:
+        for name in (c.get("mainstream", []) if c.get("adopt") else []):
+            if name in state or name not in listed or not installed_version(name) or repo_version(name):
+                continue
+            here = local_info("-Qi", name)
+            state[name] = {"source": "aur", "version": installed_version(name), "url": here[0]["url"] if here else None}
+            added.append(name)
+    if added:
+        save_state(state)
+        log("from now on updated from the AUR, not from [sunshine]: " + ", ".join(added))
+
+
 def update_hold(state):
     """pacman would replace a handed-over package with a newer copy in [sunshine]: such names are held and updated here instead."""
     listed = set(run(["pacman", "-Slq", "sunshine"]).stdout.split())
@@ -440,6 +463,7 @@ def install_wanted(user):
 
 def apply(user):
     install_wanted(user)
+    adopt_installed()
     entries, state = load_list(), load_state()
     todo = [e for e in entries if e["name"] not in state and (installed_version(e["name"]) or e.get("git"))]
     if not todo:
@@ -510,6 +534,7 @@ def apply(user):
 
 
 def update(user):
+    adopt_installed()
     entries = {e["name"]: e for e in load_list()}
     state = load_state()
     if not online():

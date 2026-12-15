@@ -188,6 +188,20 @@ class Sources(unittest.TestCase):
         self.assertEqual(self.local()["wlogout"]["version"], "1.3-1")
         self.assertEqual(self.read(f"{self.root}/var/lib/sunshine/wanted-packages"), "nowhere\n")
 
+    def test_aur_owned_package_in_sunshine_repo_is_adopted_and_held(self):
+        self.write(f"{self.w}/map.toml", '[[component]]\nid = "uni"\nmainstream = ["uni-pkg-git", "other"]\nadopt = true\n\n'
+                                         '[[component]]\nid = "x"\nmainstream = ["gtkmm"]\n')
+        self.db["repos"]["sunshine"]["uni-pkg-git"] = pkg("0.8.7-1"); self.db["local"] = {"uni-pkg-git": pkg("0.8.7-1", "https://github.com/o/uni"), "gtkmm": pkg("3.9-2")}
+        self.names(); self.save_db()
+        os.environ["SUNSHINE_PACKAGE_MAP"] = f"{self.w}/map.toml"
+        try:
+            r = self.tool("update")
+        finally:
+            del os.environ["SUNSHINE_PACKAGE_MAP"]
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.state()["uni-pkg-git"]["source"], "aur"); self.assertNotIn("gtkmm", self.state())   # gtkmm: no adopt flag
+        self.assertIn("IgnorePkg = uni-pkg-git", self.read(f"{self.root}/etc/pacman.conf"))
+
     def test_missing_packages_are_ignored(self):
         self.assertNotIn("gone", self.tool("status").stdout)
 

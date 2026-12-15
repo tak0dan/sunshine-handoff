@@ -28,7 +28,8 @@ is reviewed again, and unattended runs (installer) leave AUR packages waiting. G
 
 Builds run as an ordinary user (only dependencies and the finished package are installed as root); nothing is ever downgraded; a package
 that cannot be fetched or built stays as it is and is retried at the next update. Names the `[sunshine]` repository also carries are held
-with `IgnorePkg`. `sunshine-sources update` (run by `sunshine-update`) updates handed-over packages from their sources.
+with `IgnorePkg`. Components marked `adopt = true` in the package map (the store and UNI) are adopted too: when one is installed while `[sunshine]` carries the same name, it is
+recorded as AUR-sourced, held with `IgnorePkg` and updated from the AUR, so the repository's older mirror can never replace it. `sunshine-sources update` (run by `sunshine-update`) updates handed-over packages from their sources.
 If an image package was never installed, `apply` can also install it directly from its recorded git source, using the exact manifest name
 and subdirectory. Missing packages already handed over are not reinstalled.
 
