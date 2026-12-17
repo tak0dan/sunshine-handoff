@@ -284,6 +284,18 @@ def recipe_unchanged(tree, known_tree, srcinfo, pkgbuild, current):
     return current == (f"{epoch}:" if epoch else "") + f"{ver}-{rel}"
 
 
+def recipe_older(srcinfo, pkgbuild, current):
+    """The version a fixed (non-VCS) recipe offers when it is older than the installed package, else None: nothing to build for it."""
+    if not current or re.search(r"^pkgver\(\)", pkgbuild, re.M):
+        return None
+    field = lambda k: next(iter(re.findall(rf"^\s*{k} = (\S+)", srcinfo, re.M)), "")
+    ver, rel, epoch = field("pkgver"), field("pkgrel"), field("epoch")
+    if not ver or not rel:
+        return None
+    offered = (f"{epoch}:" if epoch else "") + f"{ver}-{rel}"
+    return offered if older(offered, current) else None
+
+
 def build_and_install(name, url, subdir, user, current, old=None, reviewed_base=None, known_tree=None, unchanged_ok=False):
     """Build `url` as `user` and install the package called `name`, replacing `old`. reviewed_base: an AUR recipe, which must be approved."""
     account = pwd.getpwnam(user)
@@ -317,6 +329,9 @@ def build_and_install(name, url, subdir, user, current, old=None, reviewed_base=
             recipe = ""
         if unchanged_ok and recipe_unchanged(LAST_TREE, known_tree, info.stdout, recipe, current):   # not when handing over: that is meant to replace the copy
             return True, UNCHANGED
+        offered = recipe_older(info.stdout, recipe, current)
+        if offered:      # built for nothing before: the source is not newer than what is installed
+            return False, f"the source offers {offered}, older than the installed {current}: kept (not built)"
         deps = srcinfo_deps(info.stdout)
         if deps:
             # build and run dependencies from the repositories, installed by root; the build itself never has root

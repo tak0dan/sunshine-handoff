@@ -215,6 +215,17 @@ class Sources(unittest.TestCase):
         self.assertFalse(same("t2", None, vcs, "pkgver() {\n}\n", "r494.0e3707f-3"))
         self.assertTrue(same("t2", None, "\tepoch = 1\n\tpkgver = 3\n\tpkgrel = 1\n", "", "1:3-1"))
 
+    def test_a_recipe_older_than_the_installed_package_is_not_built(self):
+        """research/300 B6: four of fourteen builds ended 'the source offers 0.1.0-1, older than the installed 0.1.0-3: kept', built for nothing."""
+        older = sources.recipe_older
+        src = "pkgbase = x\n\tpkgver = 0.1.0\n\tpkgrel = 1\n"
+        self.assertEqual(older(src, "", "0.1.0-3"), "0.1.0-1")
+        self.assertIsNone(older(src, "", "0.1.0-1"))                       # same: the other check decides
+        self.assertIsNone(older(src, "", "0.0.9-9"))                       # newer recipe: build
+        self.assertIsNone(older(src, "", None))
+        self.assertIsNone(older(src, "pkgver() {\n  echo r9\n}\n", "0.1.0-3"))   # a VCS recipe computes its version while building
+        self.assertEqual(older("\tepoch = 1\n\tpkgver = 3\n\tpkgrel = 1\n", "", "2:1-1"), "1:3-1")
+
     def test_missing_packages_are_ignored(self):
         self.assertNotIn("gone", self.tool("status").stdout)
 
