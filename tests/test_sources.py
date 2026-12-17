@@ -226,6 +226,16 @@ class Sources(unittest.TestCase):
         self.assertIsNone(older(src, "pkgver() {\n  echo r9\n}\n", "0.1.0-3"))   # a VCS recipe computes its version while building
         self.assertEqual(older("\tepoch = 1\n\tpkgver = 3\n\tpkgrel = 1\n", "", "2:1-1"), "1:3-1")
 
+    def test_a_source_that_builds_what_is_installed_is_not_built(self):
+        """research/330 B4: ten git builds took 380 s although the same packages were installed."""
+        src = "pkgbase = x\n\tpkgver = 0.1.0\n\tpkgrel = 1\n"
+        self.assertTrue(sources.recipe_same_version(src, "", "0.1.0-1"))
+        self.assertFalse(sources.recipe_same_version(src, "", "0.1.0-3"))      # older: the 'kept' path decides
+        self.assertFalse(sources.recipe_same_version(src, "", "0.0.9-1"))      # newer recipe: build
+        self.assertTrue(sources.vcs_has_commit("pkgver() {\n}\n", "r494.0e3707f-3", "0e3707fabcdef"))
+        self.assertFalse(sources.vcs_has_commit("pkgver() {\n}\n", "r494.0e3707f-3", "1111111abcdef"))
+        self.assertFalse(sources.vcs_has_commit("", "0.1.0-1", "0e3707f"))     # not a VCS recipe
+
     def test_missing_packages_are_ignored(self):
         self.assertNotIn("gone", self.tool("status").stdout)
 

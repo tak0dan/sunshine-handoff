@@ -31,6 +31,7 @@ import variants  # noqa: E402
 ROOT = os.environ.get("SUNSHINE_ROOT", "")
 LIST = os.environ.get("SUNSHINE_PREINSTALLED", ROOT + "/usr/share/sunshine/preinstalled.toml")
 STATE = ROOT + "/var/lib/sunshine/sources.json"
+KEPT = ROOT + "/var/lib/sunshine/sources-kept.json"     # {package: "<remote HEAD>|<installed version>"}: a source that was found not newer; not looked at again until one changes
 REVIEWED = ROOT + "/var/lib/sunshine/reviewed.json"     # {AUR package base: reviewed commit}
 PREFS = ROOT + "/etc/sunshine/sources.toml"             # the administrator's choices; optional
 PACMAN_CONF = ROOT + "/etc/pacman.conf"
@@ -284,6 +285,26 @@ def recipe_unchanged(tree, known_tree, srcinfo, pkgbuild, current):
     return current == (f"{epoch}:" if epoch else "") + f"{ver}-{rel}"
 
 
+def vcs_has_commit(pkgbuild, current, commit):
+    """True when the installed version of a VCS package was built from `commit` (its pkgver() ends in the short hash): building gives it again."""
+    return bool(current and commit and re.search(r"^pkgver\(\)", pkgbuild, re.M) and commit[:7] in current)
+
+
+def recipe_not_newer(srcinfo, pkgbuild, current):
+    """A fixed (non-VCS) recipe whose version equals the installed one or is older: building it can only give the same package or a downgrade."""
+    if not current or re.search(r"^pkgver\(\)", pkgbuild, re.M):
+        return False
+    field = lambda k: next(iter(re.findall(rf"^\s*{k} = (\S+)", srcinfo, re.M)), "")
+    ver, rel, epoch = field("pkgver"), field("pkgrel"), field("epoch")
+    if not ver or not rel:
+        return False
+    return not older(current, (f"{epoch}:" if epoch else "") + f"{ver}-{rel}")
+
+
+def recipe_same_version(srcinfo, pkgbuild, current):
+    return bool(current) and recipe_not_newer(srcinfo, pkgbuild, current) and not recipe_older(srcinfo, pkgbuild, current)
+
+
 def recipe_older(srcinfo, pkgbuild, current):
     """The version a fixed (non-VCS) recipe offers when it is older than the installed package, else None: nothing to build for it."""
     if not current or re.search(r"^pkgver\(\)", pkgbuild, re.M):
@@ -329,6 +350,9 @@ def build_and_install(name, url, subdir, user, current, old=None, reviewed_base=
             recipe = ""
         if unchanged_ok and recipe_unchanged(LAST_TREE, known_tree, info.stdout, recipe, current):   # not when handing over: that is meant to replace the copy
             return True, UNCHANGED
+        head = run(["git", "-C", f"{work}/repo", "rev-parse", "HEAD"]).stdout.strip()
+        if not unchanged_ok and not old and (vcs_has_commit(recipe, current, head) or recipe_same_version(info.stdout, recipe, current)):
+            return True, UNCHANGED        # handing over: the installed package already is what this source builds (research/330 B4: ten builds, 380 s, for nothing)
         offered = recipe_older(info.stdout, recipe, current)
         if offered:      # built for nothing before: the source is not newer than what is installed
             return False, f"the source offers {offered}, older than the installed {current}: kept (not built)"
@@ -567,7 +591,22 @@ def apply(user):
             version = None
         for warning in c.warnings:
             log(f"  {name}: note: {warning}")
+        gate = None
+        if source == "git":
+            ref = run(["git", "ls-remote", e["git"], "HEAD"], timeout=60).stdout.split()
+            gate = f"{ref[0]}|{current}" if ref else None
+            if gate and load_state(KEPT).get(name) == gate:
+                left += 1
+                log(f"  {name}: kept as it is: the source has not changed since it was found not newer")
+                continue
         ok, detail = take_from(e, source, version, user, current, c.name, query)
+        if gate:
+            kept = load_state(KEPT)
+            if not ok and "kept (not built)" in str(detail):
+                kept[name] = gate
+            else:
+                kept.pop(name, None)
+            save_state(kept, KEPT)
         if ok:
             state[name] = {"source": source, "package": c.name, "url": c.url, "version": installed_version(c.name),
                            "since": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
