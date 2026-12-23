@@ -51,7 +51,7 @@ Conséquences pour cet outil :
   l'officiel. Le transfert compte moins qu'avant, et la carte ne garde que les composants dont l'équivalent amont existe vraiment.
 - La retenue `IgnorePkg` (`sunshine-sources`) reste : elle protège toujours les paquets compilés depuis l'AUR ou git (ils ne sont dans aucune base
   de synchronisation) contre le remplacement par une copie plus récente dans `[sunshine]`.
-- Les éditions et lunes (`sunshine-edition-*`, `sunshine-moon-*`) sont propres à Sunshine et ne sont jamais transférées.
+- Les éditions et Moons (`sunshine-edition-*`, `sunshine-moon-*`) sont propres à Sunshine et ne sont jamais transférées.
 
 ## Licence
 

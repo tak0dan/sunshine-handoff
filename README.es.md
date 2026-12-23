@@ -51,7 +51,7 @@ Consecuencias para esta herramienta:
   oficial. La cesión importa menos que antes, y el mapa solo conserva los componentes cuyo equivalente del upstream existe de verdad.
 - La retención con `IgnorePkg` (`sunshine-sources`) se mantiene: sigue protegiendo a los paquetes compilados desde el AUR o git (no están en ninguna base de datos
   de sincronización) de ser reemplazados por una copia más nueva en `[sunshine]`.
-- Las ediciones y lunas (`sunshine-edition-*`, `sunshine-moon-*`) son específicas de Sunshine y nunca se ceden.
+- Las ediciones y Moons (`sunshine-edition-*`, `sunshine-moon-*`) son específicas de Sunshine y nunca se ceden.
 
 ## Licencia
 
